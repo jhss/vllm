@@ -58,9 +58,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
     @property
     def is_monolithic(self) -> bool:
         # Escape hatch for CPU, which stays on the old monolithic path.
-        if self.unquantized_backend == UnquantizedMoeBackend.CPU:
+        if self.unquantized_backend in (
+            UnquantizedMoeBackend.CPU,
+            UnquantizedMoeBackend.FLASHMOE,
+        ):
             return True
         return super().is_monolithic
+
+    @property
+    def uses_flashmoe_runner_path(self) -> bool:
+        return self.unquantized_backend == UnquantizedMoeBackend.FLASHMOE
 
     @property
     def supports_eplb(self) -> bool:
@@ -384,3 +391,21 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
                 e_score_correction_bias=layer.e_score_correction_bias,
                 routed_scaling_factor=layer.routed_scaling_factor,
             )
+
+    def apply_flashmoe(
+        self,
+        layer: "RoutedExperts",
+        x: torch.Tensor,
+        gate_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.uses_flashmoe_runner_path
+        assert self.moe_kernel is not None
+        fused_experts = self.moe_kernel.fused_experts
+        apply_with_gate_weight = getattr(fused_experts, "apply_with_gate_weight")
+        return apply_with_gate_weight(
+            hidden_states=x,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            gate_weight=gate_weight,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+        )

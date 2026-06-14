@@ -342,6 +342,10 @@ class MoERunner(MoERunnerInterface):
     def _quant_method(self) -> FusedMoEMethodBase:
         return self.routed_experts.quant_method
 
+    @property
+    def _uses_flashmoe_runner_path(self) -> bool:
+        return getattr(self._quant_method, "uses_flashmoe_runner_path", False)
+
     def apply_routed_input_transform(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -542,33 +546,54 @@ class MoERunner(MoERunnerInterface):
         via the router, and the actual fused MoE computation. Returns
         (shared_expert_output, fused_expert_output).
         """
-        self._maybe_apply_shared_experts(
-            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
-        )
-
-        if self.routed_experts.quant_method.is_monolithic:
-            # Monolithic kernels: pass router_logits to routed_experts
-            fused_out = self.routed_experts.forward_monolithic(
+        if self._uses_flashmoe_runner_path:
+            if self._shared_experts is not None:
+                raise RuntimeError(
+                    "The experimental FlashMoE backend does not support shared "
+                    "experts yet."
+                )
+            if self.gate is None or not hasattr(self.gate, "weight"):
+                raise RuntimeError(
+                    "The experimental FlashMoE backend currently requires an "
+                    "internal gate module with a weight tensor."
+                )
+            if self._fse_fuse_gate:
+                raise RuntimeError(
+                    "The experimental FlashMoE backend does not support fused "
+                    "shared-expert gates yet."
+                )
+            fused_out = self.routed_experts.forward_flashmoe(
                 x=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
+                gate_weight=self.gate.weight,
             )
         else:
-            # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            if self.routed_experts.quant_method.is_monolithic:
+                # Monolithic kernels: pass router_logits to routed_experts
+                fused_out = self.routed_experts.forward_monolithic(
+                    x=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                )
+            else:
+                # Modular kernels: select experts first, then call routed_experts
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         self._maybe_apply_shared_experts(
             shared_experts_input,
@@ -802,7 +827,7 @@ class MoERunner(MoERunnerInterface):
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
-        if self.gate is not None:
+        if self.gate is not None and not self._uses_flashmoe_runner_path:
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
                 router_logits = F.linear(hidden_states, self._combined_gate_weight)

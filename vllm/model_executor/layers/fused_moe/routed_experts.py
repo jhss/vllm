@@ -1113,6 +1113,18 @@ class RoutedExperts(PluggableLayer):
             input_ids=input_ids,
         )
 
+    def forward_flashmoe(
+        self,
+        x: torch.Tensor,
+        gate_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        assert getattr(self.quant_method, "uses_flashmoe_runner_path", False)
+        return self.quant_method.apply_flashmoe(
+            layer=self,
+            x=x,
+            gate_weight=gate_weight,
+        )
+
     def forward(
         self,
         *args,

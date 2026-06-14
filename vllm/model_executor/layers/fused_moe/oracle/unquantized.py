@@ -30,6 +30,7 @@ logger = init_logger(__name__)
 class UnquantizedMoeBackend(Enum):
     FLASHINFER_TRTLLM = "FlashInfer TRTLLM"
     FLASHINFER_CUTLASS = "FlashInfer CUTLASS"
+    FLASHMOE = "FlashMoE"
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
@@ -102,6 +103,13 @@ def backend_to_kernel_cls(
 
         return FlashInferExperts
 
+    elif backend == UnquantizedMoeBackend.FLASHMOE:
+        from vllm.model_executor.layers.fused_moe.experts.flashmoe import (
+            FlashMoEExperts,
+        )
+
+        return FlashMoEExperts
+
     elif backend == UnquantizedMoeBackend.AITER:
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterExperts,
@@ -138,6 +146,7 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
         "triton": UnquantizedMoeBackend.TRITON,
         "flashinfer_trtllm": UnquantizedMoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": UnquantizedMoeBackend.FLASHINFER_CUTLASS,
+        "flashmoe": UnquantizedMoeBackend.FLASHMOE,
         "aiter": UnquantizedMoeBackend.AITER,
     }
     if backend := mapping.get(runner_backend):
@@ -290,13 +299,25 @@ def make_unquantized_moe_kernel(
 ) -> mk.FusedMoEKernel:
     # Create Prepare/Finalize
     is_monolithic = issubclass(experts_cls, mk.FusedMoEExpertsMonolithic)
-    prepare_finalize = maybe_make_prepare_finalize(
-        moe=moe_config,
-        quant_config=quant_config,
-        routing_tables=routing_tables,
-        allow_new_interface=True,
-        use_monolithic=is_monolithic,
-    )
+    if backend == UnquantizedMoeBackend.FLASHMOE:
+        # FlashMoE owns distributed dispatch/combine internally. Using vLLM's
+        # EP prepare/finalize here would double-dispatch tokens before the
+        # FlashMoE persistent kernel sees them.
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (  # noqa: E501
+            make_moe_prepare_and_finalize_no_dp_ep,
+        )
+
+        prepare_finalize = make_moe_prepare_and_finalize_no_dp_ep(
+            use_monolithic=True
+        )
+    else:
+        prepare_finalize = maybe_make_prepare_finalize(
+            moe=moe_config,
+            quant_config=quant_config,
+            routing_tables=routing_tables,
+            allow_new_interface=True,
+            use_monolithic=is_monolithic,
+        )
     assert prepare_finalize is not None
 
     logger.info_once("Using %s", prepare_finalize.__class__.__name__)
